@@ -1,0 +1,102 @@
+# DyPyBench #3 (flask-api) — run the same test command uninstrumented and under CIMonitor
+# (setup-cintent), workflow-telemetry-action and Scalene, 3 repetitions each.
+# Mirrors avishak-umd/grab's related-tools.yml. workflow_dispatch only.
+
+name: Related Tools Comparison
+
+on:
+  workflow_dispatch:
+    inputs:
+      tools:
+        description: 'JSON list of tools to run'
+        default: '["uninstrumented", "cimonitor", "workflow-telemetry", "scalene"]'
+      runner:
+        description: 'Runner image (CIMonitor BCC tools break on kernel 7.0: ubuntu-24.04 / ubuntu-latest)'
+        default: 'ubuntu-22.04'
+
+jobs:
+  profile:
+    name: ${{ matrix.tool }} (rep ${{ matrix.rep }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: ${{ fromJSON(inputs.tools) }}
+        rep: [1, 2, 3]
+    steps:
+      - name: Collect Workflow Telemetry
+        if: matrix.tool == 'workflow-telemetry'
+        uses: step-security/workflow-telemetry-action@v2
+        with:
+          proc_trace_table_show: "true"
+          comment_on_pr: "false"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -e .
+          pip install pytest pytest-timeout
+
+      - name: Install Scalene
+        if: matrix.tool == 'scalene'
+        run: pip install scalene==2.4.0
+
+      - name: Check BCC tools for CIMonitor
+        if: matrix.tool == 'cimonitor'
+        run: |
+          echo "kernel=$(uname -r) image=$ImageOS/$ImageVersion"; . /etc/os-release; echo "$PRETTY_NAME"
+          probe() { sudo timeout -s INT 20 execsnoop-bpfcc -qtx --max-args 5 2>&1 | head -5; }
+          out=$(probe); echo "probe1: $out"
+          if ! echo "$out" | grep -q PCOMM; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq bpfcc-tools "linux-headers-$(uname -r)" || sudo apt-get install -y -qq bpfcc-tools
+            out=$(probe); echo "probe2: $out"
+          fi
+
+      - uses: JavidDitty/setup-cintent@main
+        if: matrix.tool == 'cimonitor'
+        with:
+          profiler: "setprofile"
+
+      - name: Run test suite
+        if: matrix.tool != 'scalene'
+        timeout-minutes: 350
+        run: |
+          timeout -s INT -k 20m 325m pytest --timeout=300 --import-mode=importlib flask_api/tests 2>&1 | tee pytest-output.log || true
+
+      - name: Run test suite (Scalene)
+        if: matrix.tool == 'scalene'
+        timeout-minutes: 350
+        run: |
+          timeout -s INT -k 20m 325m scalene run --program-path "$GITHUB_WORKSPACE" -o scalene-profile.json "$(which pytest)" --- --timeout=300 --import-mode=importlib flask_api/tests 2>&1 | tee pytest-output.log || true
+          scalene view --cli scalene-profile.json > scalene-report.txt 2>&1 || true
+
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-flask-api-${{ matrix.tool }}-${{ matrix.rep }}
+          path: pytest-output.log
+
+      - name: Upload Scalene profile
+        if: always() && matrix.tool == 'scalene'
+        uses: actions/upload-artifact@v4
+        with:
+          name: scalene-flask-api-${{ matrix.rep }}
+          path: |
+            scalene-profile.json
+            scalene-report.txt
+
+      - name: Upload CIntent Artifacts
+        if: always() && matrix.tool == 'cimonitor'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.CINTENT_ARTIFACT_NAME }}
+          path: ${{ env.CINTENT_LOGS }}
